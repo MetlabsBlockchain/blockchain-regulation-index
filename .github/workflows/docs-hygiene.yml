@@ -1,0 +1,131 @@
+name: Docs hygiene
+
+# Comprueba en cada PR la documentación y el scaffolding de IA. Solo lee el
+# repositorio: no usa secretos, no publica y no ejecuta scripts/.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  docs-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check docs and AI scaffolding
+        shell: bash
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          FAIL=0
+          error() { echo "::error file=$1::$2"; FAIL=1; }
+
+          # 1. Apuntes temporales de IA, ficheros locales y .md sueltos en la raíz
+          while IFS= read -r -d '' file; do
+            base=${file##*/}
+            case "${base^^}" in
+              STATE.MD|PENDING.MD|HANDOVER.MD|ACTION-PLAN.MD|FULL-AUDIT-REPORT.MD|DEVIATIONS.MD|AGENT-RULES.MD|SCRATCH.MD|AI-NOTES.MD)
+                error "$file" "Apunte temporal de IA. Usa .scratch/ o registra la decisión en docs/decisions/."
+                continue ;;
+            esac
+            case "$file" in
+              *.local.md|.claude/settings.local.json|.scratch/*)
+                error "$file" "Fichero local que no debe versionarse (ver .gitignore)."
+                continue ;;
+            esac
+            if [[ "$file" != */* && "${base^^}" == *.MD ]]; then
+              case "$file" in
+                README.md|AGENTS.md|CLAUDE.md|CHANGELOG.md|CONTRIBUTING.md|LICENSE.md|SECURITY.md) ;;
+                *) error "$file" "Markdown suelto en la raíz fuera de la lista permitida en AGENTS.md." ;;
+              esac
+            fi
+          done < <(git ls-files -z)
+
+          # 2. AGENTS.md: menos de 32.768 bytes y de 200 líneas
+          if [ -f AGENTS.md ]; then
+            bytes=$(wc -c < AGENTS.md)
+            lines=$(wc -l < AGENTS.md)
+            [ "$bytes" -lt 32768 ] || error AGENTS.md "Ocupa $bytes bytes; debe quedar por debajo de 32768."
+            [ "$lines" -lt 200 ] || error AGENTS.md "Tiene $lines líneas; debe quedar por debajo de 200."
+          else
+            error AGENTS.md "Falta AGENTS.md."
+          fi
+
+          # 3. CLAUDE.md: @AGENTS.md en la línea 1 y menos de 200 líneas
+          if [ -f CLAUDE.md ]; then
+            first=$(head -n 1 CLAUDE.md)
+            lines=$(wc -l < CLAUDE.md)
+            [ "$first" = "@AGENTS.md" ] || error CLAUDE.md "La línea 1 debe ser exactamente @AGENTS.md."
+            [ "$lines" -lt 200 ] || error CLAUDE.md "Tiene $lines líneas; debe quedar por debajo de 200."
+          else
+            error CLAUDE.md "Falta CLAUDE.md."
+          fi
+
+          # 4. Reglas: frontmatter con paths: y ningún patrón huérfano
+          while IFS= read -r -d '' rule; do
+            # Un patrón por línea ("- patrón"), solo si el frontmatter se cierra
+            globs=$(awk '
+              { sub(/\r$/, "") }
+              NR == 1 { if ($0 != "---") exit; next }
+              $0 == "---" { closed = 1; exit }
+              /^paths:[ \t]*$/ { in_paths = 1; next }
+              /^[^ \t#-]/ { in_paths = 0 }
+              in_paths && /^[ \t]*-[ \t]+/ {
+                sub(/^[ \t]*-[ \t]+/, ""); sub(/[ \t]+$/, "")
+                gsub(/^["\047]|["\047]$/, "")
+                out = out $0 "\n"
+              }
+              END { if (closed) printf "%s", out }
+            ' "$rule")
+            if [ -z "$globs" ]; then
+              error "$rule" "Falta un frontmatter con paths: y un patrón por línea."
+              continue
+            fi
+            while IFS= read -r glob; do
+              if [ -z "$glob" ] || [ -z "$(git ls-files -- ":(glob)$glob")" ]; then
+                error "$rule" "Patrón huérfano en paths: '$glob' no coincide con ningún fichero versionado."
+              fi
+            done <<< "$globs"
+          done < <(git ls-files -z -- ':(glob).claude/rules/**/*.md')
+
+          # 5. Skills compartidas: symlink relativo que resuelve
+          if [ "$(readlink .agents/skills || true)" != "../.claude/skills" ]; then
+            error .agents/skills "Debe ser un symlink a ../.claude/skills."
+          elif [ ! -f .agents/skills/record-decision/SKILL.md ]; then
+            error .agents/skills "No resuelve hasta record-decision/SKILL.md."
+          fi
+
+          # 6. Decisiones: plantilla, índice, nombre, frontmatter y fila en el índice
+          for file in docs/decisions/0000-template.md docs/decisions/README.md; do
+            [ -f "$file" ] || error "$file" "Falta $file."
+          done
+          while IFS= read -r -d '' adr; do
+            name=${adr##*/}
+            case "$name" in README.md|0000-template.md) continue ;; esac
+            if [[ ! "$name" =~ ^[0-9]{4}-[a-z0-9-]+\.md$ ]]; then
+              error "$adr" "El nombre debe seguir el formato NNNN-titulo-en-kebab-case.md."
+              continue
+            fi
+            front=$(awk 'NR == 1 { if ($0 != "---") exit; next } $0 == "---" { exit } { print }' "$adr")
+            grep -Eq '^status: *[^ ]' <<< "$front" || error "$adr" "Falta status: en el frontmatter."
+            grep -Eq '^date: *[0-9]{4}-[0-9]{2}-[0-9]{2}' <<< "$front" || error "$adr" "Falta date: AAAA-MM-DD en el frontmatter."
+            grep -Eq "^\|.*${name:0:4}" docs/decisions/README.md || error "$adr" "Falta su fila en docs/decisions/README.md."
+          done < <(git ls-files -z -- 'docs/decisions/*.md')
+
+          # 7. Aviso no bloqueante: cambia la publicación o el contrato sin documentarlo
+          changed=$(git -c core.quotePath=false diff --name-only "$BASE_REF...HEAD")
+          hits=$(grep -E '^(scripts/|datapackage\.json$|\.github/workflows/publish-mirrors\.yml$)' <<< "$changed" || true)
+          if [ -n "$hits" ] && ! grep -Eq '^(README\.md$|docs/decisions/)' <<< "$changed"; then
+            echo "::notice title=Documentación viva::Esta PR cambia ${hits//$'\n'/, } sin tocar README.md ni docs/decisions/. Si cambia el proceso o el contrato público, documéntalo en esta misma PR."
+          fi
+
+          [ "$FAIL" -eq 0 ] && echo "Docs hygiene: OK"
+          exit "$FAIL"
