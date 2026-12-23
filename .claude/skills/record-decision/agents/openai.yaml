@@ -1,0 +1,4 @@
+interface:
+  display_name: "Record Decision (MADR 4.0)"
+  short_description: "Crea un ADR MADR 4.0 en docs/decisions/ y actualiza el índice"
+  default_prompt: "Usa $record-decision para registrar esta decisión técnica en docs/decisions/ en formato MADR 4.0 y actualizar docs/decisions/README.md."

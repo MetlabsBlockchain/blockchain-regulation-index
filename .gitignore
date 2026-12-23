@@ -2,3 +2,9 @@ __pycache__/
 *.pyc
 out/
 .DS_Store
+
+# Local AI agent notes and overrides (never commit)
+CLAUDE.local.md
+.claude/settings.local.json
+.scratch/
+*.local.md
